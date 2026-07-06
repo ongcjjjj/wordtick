@@ -1,0 +1,11 @@
+# 本地 HTTPS 证书（私钥不进仓库）
+*.pem
+
+# 系统 / 依赖
+.DS_Store
+node_modules/
+
+# 环境变量（以防未来添加密钥类文件）
+.env
+.env.local
+.env.*.local

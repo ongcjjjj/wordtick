@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>WordTick - 智能文档助手</title>
+    <link rel="stylesheet" href="styles.css">
+    <script src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js"></script>
+</head>
+<body>
+    <div class="app-container">
+        <header class="app-header">
+            <div>
+                <h1>WordTick</h1>
+                <span class="subtitle">智能文档助手</span>
+            </div>
+        </header>
+
+        <section class="config-section">
+            <div class="section-header">
+                <div>
+                    <h2>API 配置</h2>
+                    <p id="config-summary" class="helper-text helper-tight">当前为未命名草稿</p>
+                </div>
+            </div>
+
+            <div class="form-group">
+                <label for="saved-configs">已保存配置</label>
+                <div class="inline-row">
+                    <select id="saved-configs">
+                        <option value="">当前未绑定已保存配置</option>
+                    </select>
+                    <button id="load-config-btn" class="btn btn-secondary">加载</button>
+                    <button id="new-config-btn" class="btn btn-ghost">新建</button>
+                </div>
+            </div>
+
+            <div class="form-group">
+                <label for="config-name">配置名称</label>
+                <input type="text" id="config-name" placeholder="例如：OpenAI 主账号">
+            </div>
+
+            <div class="form-group">
+                <label for="api-provider">协议类型</label>
+                <select id="api-provider">
+                    <option value="openai">OpenAI 兼容</option>
+                    <option value="anthropic">Anthropic 兼容</option>
+                </select>
+                <p class="field-note">这里按接口协议选，不按模型厂商选。Claude 也可能走 OpenAI 兼容协议。</p>
+            </div>
+
+            <div class="form-group">
+                <label for="api-key">API Key</label>
+                <input type="password" id="api-key" placeholder="sk-..." autocomplete="off">
+            </div>
+
+            <div class="form-group">
+                <label for="model-input">模型名称</label>
+                <input type="text" id="model-input" placeholder="例如：gpt-4o / claude-3-5-sonnet-20241022" autocomplete="off">
+                <p id="provider-hint" class="field-note">输入你实际要调用的模型名称，不再限制为预设选项。</p>
+            </div>
+
+            <div class="form-group">
+                <label for="api-base-url">API Base URL</label>
+                <input type="text" id="api-base-url" placeholder="留空则使用官方默认地址" autocomplete="off">
+                <p id="base-url-hint" class="field-note">留空时使用官方地址；自定义时填写兼容协议的 Base URL，例如 https://api.openai.com/v1。</p>
+            </div>
+
+            <div class="button-group">
+                <button id="test-connection-btn" class="btn btn-secondary">测试连接</button>
+                <button id="save-config-btn" class="btn btn-primary">保存配置</button>
+            </div>
+            <div class="button-group">
+                <button id="delete-config-btn" class="btn btn-danger btn-full">删除当前保存配置</button>
+            </div>
+            <div id="connection-status" class="status-message"></div>
+        </section>
+
+        <section class="selection-section">
+            <h2>编辑目标</h2>
+            <div class="checkbox-group">
+                <input type="checkbox" id="use-selection" checked>
+                <label for="use-selection">优先编辑当前选区</label>
+            </div>
+            <p id="selection-mode-hint" class="helper-text">
+                勾选时会优先对当前选中的内容执行修改或格式调整。
+            </p>
+            <button id="get-selection-btn" class="btn btn-secondary btn-full">获取当前选区内容</button>
+            <div id="selection-meta" class="selection-meta">未读取选区</div>
+            <div id="selection-preview" class="preview-box">点击上方按钮后，这里会显示当前选区内容预览。</div>
+        </section>
+
+        <section class="prompt-section">
+            <div class="section-header">
+                <h2>AI 指令</h2>
+                <span class="helper-badge">Cmd/Ctrl + Enter 发送</span>
+            </div>
+
+            <div class="form-group">
+                <label for="action-type">操作类型</label>
+                <select id="action-type">
+                    <option value="auto">自动识别</option>
+                    <option value="modify">修改文本</option>
+                    <option value="format">调整格式</option>
+                    <option value="table">插入表格</option>
+                    <option value="general">通用编辑</option>
+                </select>
+            </div>
+
+            <div class="form-group">
+                <label>常用指令</label>
+                <div class="template-grid">
+                    <button class="prompt-chip" data-action-type="modify" data-prompt="把选中的内容润色成更专业、更自然的中文表达">润色选区</button>
+                    <button class="prompt-chip" data-action-type="modify" data-prompt="把选中的内容改成正式商务语气">正式语气</button>
+                    <button class="prompt-chip" data-action-type="general" data-prompt="把选中的内容整理成 3 个简洁要点">提炼要点</button>
+                    <button class="prompt-chip" data-action-type="table" data-prompt="插入一个 3 行 4 列的表格，带表头">插入表格</button>
+                    <button type="button" id="data-check-chip" class="prompt-chip" data-action-type="modify" data-prompt="请校核当前选区中的参数、数据、单位、公式变量和计算结果，默认以前文内容为准。只允许修改不一致的数据位、参数符号、单位和公式结果；必须保留原文所有非数据文字、段落顺序、换行、标点和公式数量，不要润色、删减、总结、重排或重写公式。若无需修改，请返回原文。">数据校核</button>
+                    <button type="button" id="context-toggle-btn" class="prompt-chip">上下文</button>
+                    <button type="button" id="omml-toggle-btn" class="prompt-chip">OMML 公式：关</button>
+                    <button type="button" id="formula-tools-btn" class="prompt-chip">公式处理</button>
+                </div>
+                <p id="omml-formula-hint" class="field-note">关闭时按普通文本插入；开启后会把 `$...$`、`x^2`、`H_2O` 这类公式片段转成 Word 公式对象。</p>
+                <div id="formula-tools-container" class="formula-tools-container">
+                    <div id="formula-tools-popover" class="formula-tools-popover hidden">
+                        <div class="formula-tools-header">
+                            <strong>公式处理</strong>
+                            <button type="button" id="close-formula-tools-btn" class="btn btn-ghost">✕</button>
+                        </div>
+                        <p class="field-note">对当前选区中的公式进行美化处理，或在公式下方生成“式中”变量注释。</p>
+                        <div class="formula-tools-actions">
+                            <button type="button" id="formula-beautify-btn" class="btn btn-primary">公式美化</button>
+                            <button type="button" id="formula-annotation-btn" class="btn btn-secondary">生成注释</button>
+                        </div>
+                        <div id="formula-tools-status" class="status-message hidden"></div>
+                    </div>
+                </div>
+                <div id="context-controls" class="context-controls hidden">
+                    <div class="context-toolbar">
+                        <button type="button" id="context-picker-btn" class="btn btn-ghost">选择上下文</button>
+                        <span id="context-summary" class="helper-text helper-tight">未启用上下文</span>
+                    </div>
+
+                    <div id="context-popover" class="context-popover hidden">
+                        <div class="context-popover-header">
+                            <div>
+                                <strong>参考上下文</strong>
+                                <p id="context-popover-hint" class="field-note">按标题勾选章节；如果不勾选，默认参考全文。</p>
+                            </div>
+                            <button type="button" id="refresh-context-btn" class="btn btn-ghost">刷新章节</button>
+                        </div>
+
+                        <div id="context-sections-status" class="context-sections-status">正在读取文档章节...</div>
+                        <div id="context-sections-list" class="context-sections-list"></div>
+
+                        <div class="context-actions">
+                            <button type="button" id="previous-context-btn" class="btn btn-secondary">选区前文</button>
+                            <button type="button" id="clear-context-selection-btn" class="btn btn-secondary">默认全文</button>
+                            <button type="button" id="close-context-popover-btn" class="btn btn-primary">完成</button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="form-group">
+                <label for="user-prompt">输入指令</label>
+                <textarea id="user-prompt" rows="5" placeholder="例如：将选中的文字加粗，或插入一个 3 行 4 列的表格"></textarea>
+            </div>
+
+            <div class="form-group">
+                <label>插入样式</label>
+                <div class="insertion-mode-row" role="group" aria-label="插入样式">
+                    <button type="button" id="insert-mode-body" class="toggle-chip is-active">正文</button>
+                    <button type="button" id="insert-mode-heading" class="toggle-chip">标题</button>
+                </div>
+                <div id="heading-level-panel" class="heading-level-panel hidden" role="group" aria-label="标题级别">
+                    <button type="button" class="level-chip is-active" data-heading-level="1">1级标题</button>
+                    <button type="button" class="level-chip" data-heading-level="2">2级标题</button>
+                    <button type="button" class="level-chip" data-heading-level="3">3级标题</button>
+                    <button type="button" class="level-chip" data-heading-level="4">4级标题</button>
+                    <button type="button" class="level-chip" data-heading-level="5">5级标题</button>
+                    <button type="button" class="level-chip" data-heading-level="6">6级标题</button>
+                </div>
+                <p id="insertion-style-hint" class="field-note">当前会按正文样式插入新内容。</p>
+            </div>
+
+            <div class="button-group">
+                <button id="send-btn" class="btn btn-primary btn-full">发送指令</button>
+                <button id="clear-btn" class="btn btn-secondary btn-full">清空</button>
+            </div>
+        </section>
+
+        <section class="result-section">
+            <div class="section-header">
+                <div>
+                    <h2>操作结果</h2>
+                    <p id="result-meta" class="helper-text helper-tight">等待操作...</p>
+                </div>
+                <button id="copy-result-btn" class="btn btn-ghost">复制结果</button>
+            </div>
+            <div id="result-display" class="result-box">等待操作...</div>
+        </section>
+    </div>
+
+    <div id="loading-overlay" class="loading-overlay hidden">
+        <div class="spinner"></div>
+        <span>AI 处理中...</span>
+        <button id="cancel-request-btn" class="btn btn-danger" hidden>中止请求</button>
+    </div>
+
+    <script src="ai/api-handler.js"></script>
+    <script src="ai/openai-adapter.js"></script>
+    <script src="ai/anthropic-adapter.js"></script>
+    <script src="utils/command-parser.js"></script>
+    <script src="utils/document-utils.js"></script>
+    <script src="app.js"></script>
+</body>
+</html>
