@@ -43,29 +43,50 @@ class DocumentUtils {
                     return { success: false, error: `未找到文本：${findText}` };
                 }
 
-                if (options.replaceAll) {
-                    searchResults.items.forEach((result) => {
-                        if (options.ommlFormulaEnabled) {
-                            result.insertOoxml(this.buildContentOoxml(normalizedReplacement), Word.InsertLocation.replace);
-                        } else {
-                            result.insertText(normalizedReplacement, Word.InsertLocation.replace);
-                        }
+                const targets = options.replaceAll ? searchResults.items : searchResults.items.slice(0, 1);
+                if (!options.ommlFormulaEnabled) {
+                    targets.forEach((result) => {
+                        result.insertText(normalizedReplacement, Word.InsertLocation.replace);
                     });
                     await context.sync();
-                    return { success: true, count: searchResults.items.length };
+                    return { success: true, count: targets.length };
                 }
 
-                if (options.ommlFormulaEnabled) {
-                    searchResults.items[0].insertOoxml(this.buildContentOoxml(normalizedReplacement), Word.InsertLocation.replace);
-                } else {
-                    searchResults.items[0].insertText(normalizedReplacement, Word.InsertLocation.replace);
-                }
+                const ooxmlResults = targets.map((result) => result.getOoxml());
                 await context.sync();
-                return { success: true, count: 1 };
+
+                let changedCount = 0;
+                targets.forEach((result, index) => {
+                    const sourceOoxml = ooxmlResults[index].value || '';
+                    const patched = this.replaceVisibleTextInOoxml(sourceOoxml, findText, normalizedReplacement);
+                    if (patched.changed) {
+                        result.insertOoxml(patched.ooxml, Word.InsertLocation.replace);
+                        changedCount += 1;
+                    }
+                });
+
+                if (!changedCount) {
+                    return { success: false, error: `未修改文本：匹配内容位于受保护的 OMML 公式中：${findText}` };
+                }
+
+                await context.sync();
+                return {
+                    success: true,
+                    count: changedCount,
+                    skippedFormulaMatches: targets.length - changedCount
+                };
             }
 
             const selection = context.document.getSelection();
             if (options.ommlFormulaEnabled) {
+                const selectionOoxmlResult = selection.getOoxml();
+                await context.sync();
+                if (this.hasMathContentInOoxml(selectionOoxmlResult.value)) {
+                    return {
+                        success: false,
+                        error: '已取消替换：当前选区包含受保护的 OMML 公式，请缩小到纯文本范围后重试。'
+                    };
+                }
                 selection.insertOoxml(this.buildContentOoxml(normalizedReplacement), Word.InsertLocation.replace);
             } else {
                 selection.insertText(normalizedReplacement, Word.InsertLocation.replace);
@@ -96,6 +117,13 @@ class DocumentUtils {
                 let targetRange = await this.locateCorrectionRange(context, selection, correction);
 
                 if (!targetRange) {
+                    missing.push(correction.findText);
+                    continue;
+                }
+
+                const targetOoxmlResult = targetRange.getOoxml();
+                await context.sync();
+                if (this.hasMathContentInOoxml(targetOoxmlResult.value)) {
                     missing.push(correction.findText);
                     continue;
                 }
@@ -212,24 +240,53 @@ class DocumentUtils {
             return { ooxml: source, changed: false };
         }
 
-        const textNodePattern = /<((?:m|w):t)([^>]*)>([\s\S]*?)<\/\1>/g;
+        const mathRanges = [];
+        const mathPattern = /<m:oMathPara\b[\s\S]*?<\/m:oMathPara>|<m:oMath\b[\s\S]*?<\/m:oMath>/gi;
+        let mathMatch = mathPattern.exec(source);
+        while (mathMatch) {
+            mathRanges.push({
+                start: mathMatch.index,
+                end: mathMatch.index + mathMatch[0].length
+            });
+            mathMatch = mathPattern.exec(source);
+        }
+
+        const textNodePattern = /<(w:t)([^>]*)>([\s\S]*?)<\/\1>/g;
         const nodes = [];
         let visibleText = '';
+        let previousNodeEnd = 0;
         let match = textNodePattern.exec(source);
 
         while (match) {
-            const decodedText = this.decodeXmlText(match[3]);
-            nodes.push({
-                start: match.index,
-                end: match.index + match[0].length,
-                tag: match[1],
-                attributes: match[2] || '',
-                rawText: match[3],
-                text: decodedText,
-                textStart: visibleText.length,
-                textEnd: visibleText.length + decodedText.length
-            });
-            visibleText += decodedText;
+            const nodeStart = match.index;
+            const nodeEnd = match.index + match[0].length;
+            const isInsideMath = mathRanges.some((range) =>
+                nodeStart >= range.start && nodeEnd <= range.end
+            );
+
+            if (!isInsideMath) {
+                const crossesMath = mathRanges.some((range) =>
+                    range.start >= previousNodeEnd && range.end <= nodeStart
+                );
+                if (crossesMath) {
+                    visibleText += '\u0000';
+                }
+
+                const decodedText = this.decodeXmlText(match[3]);
+                nodes.push({
+                    start: nodeStart,
+                    end: nodeEnd,
+                    tag: match[1],
+                    attributes: match[2] || '',
+                    rawText: match[3],
+                    text: decodedText,
+                    textStart: visibleText.length,
+                    textEnd: visibleText.length + decodedText.length
+                });
+                visibleText += decodedText;
+                previousNodeEnd = nodeEnd;
+            }
+
             match = textNodePattern.exec(source);
         }
 
@@ -327,55 +384,416 @@ class DocumentUtils {
             && /^[A-Za-z%‰°℃℉μµΩ\u{1D400}-\u{1D7FF}]+$/u.test(compact);
     }
 
-    static async applyFormat(formatParams) {
+    static async applyFormat(formatParams = {}) {
         return Word.run(async (context) => {
             const selection = context.document.getSelection();
             const paragraphs = selection.paragraphs;
+            const originalOoxmlResult = selection.getOoxml();
             paragraphs.load('items');
+            selection.font.load('size');
             await context.sync();
 
-            if (formatParams.bold !== undefined) {
-                selection.font.bold = formatParams.bold;
-            }
-            if (formatParams.italic !== undefined) {
-                selection.font.italic = formatParams.italic;
-            }
-            if (formatParams.underline !== undefined) {
-                selection.font.underline = formatParams.underline ? Word.UnderlineType.single : Word.UnderlineType.none;
-            }
-            if (formatParams.fontSize !== undefined) {
-                selection.font.size = formatParams.fontSize;
-            }
-            if (formatParams.fontColor !== undefined) {
-                selection.font.color = formatParams.fontColor;
-            }
-            if (formatParams.fontName !== undefined) {
-                selection.font.name = formatParams.fontName;
-            }
-            if (formatParams.highlightColor !== undefined) {
-                selection.font.highlightColor = formatParams.highlightColor;
-            }
-            if (formatParams.alignment !== undefined) {
-                const alignMap = {
-                    'left': Word.Alignment.left,
-                    'center': Word.Alignment.center,
-                    'right': Word.Alignment.right,
-                    'justify': Word.Alignment.justify
-                };
+            const originalOoxml = originalOoxmlResult.value || '';
+            const originalMath = this.extractOmmlFormulas(originalOoxml);
+            const hasMath = originalMath.length > 0;
+            const hasTable = /<w:tbl[\s>]/i.test(originalOoxml);
+            const originalTableStructure = hasTable ? this.getTableStructureSignature(originalOoxml) : '';
+            const styleBuiltIn = this.resolveParagraphStyle(formatParams.style || formatParams.paragraphStyle, formatParams.headingLevel);
 
+            if (styleBuiltIn) {
                 paragraphs.items.forEach((paragraph) => {
-                    paragraph.alignment = alignMap[formatParams.alignment] || Word.Alignment.left;
-                });
-            }
-            if (formatParams.lineSpacing !== undefined) {
-                paragraphs.items.forEach((paragraph) => {
-                    paragraph.lineSpacing = formatParams.lineSpacing;
+                    paragraph.styleBuiltIn = styleBuiltIn;
                 });
             }
 
+            const alignment = this.resolveAlignment(formatParams.alignment);
+            const requestedFontSize = Number(formatParams.fontSize);
+            const selectedFontSize = Number(selection.font.size);
+            const baseFontSize = Number.isFinite(requestedFontSize) && requestedFontSize > 0
+                ? requestedFontSize
+                : Number.isFinite(selectedFontSize) && selectedFontSize > 0
+                    ? selectedFontSize
+                    : 12;
+            const lineSpacingMultiplier = Number(formatParams.lineSpacingMultiplier);
+            const resolvedLineSpacing = Number.isFinite(lineSpacingMultiplier) && lineSpacingMultiplier > 0
+                ? baseFontSize * lineSpacingMultiplier
+                : Number(formatParams.lineSpacing);
+
+            paragraphs.items.forEach((paragraph) => {
+                if (alignment) paragraph.alignment = alignment;
+                if (Number.isFinite(resolvedLineSpacing) && resolvedLineSpacing > 0) paragraph.lineSpacing = resolvedLineSpacing;
+                if (formatParams.spaceBefore !== undefined) paragraph.spaceBefore = Number(formatParams.spaceBefore);
+                if (formatParams.spaceAfter !== undefined) paragraph.spaceAfter = Number(formatParams.spaceAfter);
+                if (formatParams.firstLineIndent !== undefined) paragraph.firstLineIndent = Number(formatParams.firstLineIndent);
+                if (formatParams.leftIndent !== undefined) paragraph.leftIndent = Number(formatParams.leftIndent);
+                if (formatParams.rightIndent !== undefined) paragraph.rightIndent = Number(formatParams.rightIndent);
+                if (formatParams.keepWithNext !== undefined) paragraph.keepWithNext = Boolean(formatParams.keepWithNext);
+                if (formatParams.keepLinesTogether !== undefined) paragraph.keepLinesTogether = Boolean(formatParams.keepLinesTogether);
+                if (formatParams.pageBreakBefore !== undefined) paragraph.pageBreakBefore = Boolean(formatParams.pageBreakBefore);
+            });
+
+            let formattedTextRanges = 0;
+            let skippedFormulaRanges = 0;
+
+            if (!hasMath) {
+                this.applyCharacterFormatToRange(selection, formatParams);
+            }
+
             await context.sync();
-            return { success: true };
+
+            if (hasMath) {
+                const paragraphFormattedOoxmlResult = selection.getOoxml();
+                await context.sync();
+                const paragraphFormattedOoxml = paragraphFormattedOoxmlResult.value || '';
+                const paragraphFormattedMath = this.extractOmmlFormulas(paragraphFormattedOoxml);
+
+                if (!this.areOmmlFormulasIdentical(originalMath, paragraphFormattedMath)) {
+                    if (!hasTable) {
+                        selection.insertOoxml(originalOoxml, Word.InsertLocation.replace);
+                        await context.sync();
+                    }
+                    return {
+                        success: false,
+                        error: hasTable
+                            ? '已停止格式修改：段落格式操作可能改变表格内公式，请立即撤销本次操作。'
+                            : '已取消格式修改：检测到段落格式操作改变了选区中的 OMML 公式，原内容已恢复。'
+                    };
+                }
+
+                const characterResult = await this.applyCharacterFormatToTextRangesOutsideMath(
+                    context,
+                    selection,
+                    paragraphFormattedOoxml,
+                    formatParams
+                );
+                formattedTextRanges = characterResult.formattedTextRanges;
+                skippedFormulaRanges = characterResult.skippedFormulaRanges;
+
+                const finalOoxmlResult = selection.getOoxml();
+                await context.sync();
+                const finalOoxml = finalOoxmlResult.value || '';
+                const finalMath = this.extractOmmlFormulas(finalOoxml);
+                if (!this.areOmmlFormulasIdentical(originalMath, finalMath)) {
+                    if (!hasTable) {
+                        selection.insertOoxml(originalOoxml, Word.InsertLocation.replace);
+                        await context.sync();
+                    }
+                    return {
+                        success: false,
+                        error: hasTable
+                            ? '已停止格式修改：检测到表格内公式可能发生变化，请立即撤销本次操作。'
+                            : '已取消格式修改：检测到选区中的 OMML 公式可能发生变化，原内容已恢复。'
+                    };
+                }
+
+                if (hasTable && originalTableStructure !== this.getTableStructureSignature(finalOoxml)) {
+                    return {
+                        success: false,
+                        error: '已停止格式修改：检测到表格结构发生变化，请立即撤销本次操作。'
+                    };
+                }
+            }
+
+            return {
+                success: true,
+                formattedParagraphs: paragraphs.items.length,
+                formattedTextRanges,
+                skippedFormulaRanges,
+                containsTable: hasTable
+            };
         });
+    }
+
+    static applyCharacterFormatToRange(range, formatParams = {}) {
+        if (formatParams.bold !== undefined) {
+            range.font.bold = Boolean(formatParams.bold);
+        }
+        if (formatParams.italic !== undefined) {
+            range.font.italic = Boolean(formatParams.italic);
+        }
+        if (formatParams.underline !== undefined) {
+            range.font.underline = formatParams.underline ? Word.UnderlineType.single : Word.UnderlineType.none;
+        }
+        if (formatParams.fontSize !== undefined) {
+            const fontSize = Number(formatParams.fontSize);
+            if (Number.isFinite(fontSize) && fontSize >= 5 && fontSize <= 200) {
+                range.font.size = fontSize;
+            }
+        }
+        if (formatParams.fontColor !== undefined) {
+            range.font.color = formatParams.fontColor;
+        }
+        if (formatParams.fontName !== undefined) {
+            range.font.name = formatParams.fontName;
+        }
+        if (formatParams.highlightColor !== undefined) {
+            range.font.highlightColor = formatParams.highlightColor;
+        }
+    }
+
+    static async applyCharacterFormatToTextRangesOutsideMath(context, selection, ooxml, formatParams = {}) {
+        if (!this.hasCharacterFormat(formatParams)) {
+            return { formattedTextRanges: 0, skippedFormulaRanges: 0 };
+        }
+
+        const fragments = this.extractTextFragmentsOutsideMath(ooxml);
+        const targets = [];
+
+        fragments.forEach((fragment) => {
+            const results = selection.search(fragment, {
+                matchCase: true,
+                matchWholeWord: false,
+                matchWildcards: false
+            });
+            results.load('items');
+            targets.push(results);
+        });
+
+        await context.sync();
+
+        const ranges = targets.flatMap((results) => results.items);
+        const ooxmlResults = ranges.map((range) => range.getOoxml());
+        await context.sync();
+
+        let formattedTextRanges = 0;
+        let skippedFormulaRanges = 0;
+        ranges.forEach((range, index) => {
+            if (this.hasMathContentInOoxml(ooxmlResults[index].value || '')) {
+                skippedFormulaRanges += 1;
+                return;
+            }
+
+            this.applyCharacterFormatToRange(range, formatParams);
+            formattedTextRanges += 1;
+        });
+
+        if (formattedTextRanges) {
+            await context.sync();
+        }
+
+        return { formattedTextRanges, skippedFormulaRanges };
+    }
+
+    static extractTextFragmentsOutsideMath(ooxml) {
+        const source = String(ooxml || '');
+        const mathPattern = /<m:oMathPara\b[\s\S]*?<\/m:oMathPara>|<m:oMath\b[\s\S]*?<\/m:oMath>/gi;
+        const fragments = [];
+        const seen = new Set();
+        let offset = 0;
+        let match;
+
+        const collect = (xml) => {
+            const textPattern = /<w:t\b[^>]*>([\s\S]*?)<\/w:t>/gi;
+            let textMatch;
+            while ((textMatch = textPattern.exec(xml)) !== null) {
+                const text = this.decodeXmlText(textMatch[1]);
+                if (!text || !text.trim() || seen.has(text)) {
+                    continue;
+                }
+                seen.add(text);
+                fragments.push(text);
+            }
+        };
+
+        while ((match = mathPattern.exec(source)) !== null) {
+            collect(source.slice(offset, match.index));
+            offset = match.index + match[0].length;
+        }
+        collect(source.slice(offset));
+
+        return fragments;
+    }
+
+    static getTableStructureSignature(ooxml) {
+        const source = String(ooxml || '');
+        const tables = source.match(/<w:tbl\b[\s\S]*?<\/w:tbl>/gi) || [];
+
+        return tables.map((table) => {
+            const rows = (table.match(/<w:tr\b/gi) || []).length;
+            const cells = (table.match(/<w:tc\b/gi) || []).length;
+            const grids = (table.match(/<w:gridCol\b/gi) || []).length;
+            const merges = (table.match(/<w:(?:gridSpan|vMerge)\b[^>]*\/?\s*>/gi) || [])
+                .map((item) => item.replace(/\s+/g, ' ').trim())
+                .join('|');
+            return `${rows}:${cells}:${grids}:${merges}`;
+        }).join('||');
+    }
+
+    static applyCharacterFormatOutsideMath(ooxml, formatParams = {}) {
+        const source = String(ooxml || '');
+        if (!source || !this.hasCharacterFormat(formatParams)) {
+            return source;
+        }
+
+        const mathPattern = /<m:oMathPara\b[\s\S]*?<\/m:oMathPara>|<m:oMath\b[\s\S]*?<\/m:oMath>/gi;
+        let result = '';
+        let offset = 0;
+        let match;
+
+        while ((match = mathPattern.exec(source)) !== null) {
+            result += this.applyCharacterFormatToWordRuns(source.slice(offset, match.index), formatParams);
+            result += match[0];
+            offset = match.index + match[0].length;
+        }
+
+        result += this.applyCharacterFormatToWordRuns(source.slice(offset), formatParams);
+        return result;
+    }
+
+    static hasCharacterFormat(formatParams = {}) {
+        return ['bold', 'italic', 'underline', 'fontSize', 'fontColor', 'fontName', 'highlightColor']
+            .some((key) => formatParams[key] !== undefined);
+    }
+
+    static applyCharacterFormatToWordRuns(xml, formatParams = {}) {
+        return String(xml || '').replace(/<w:r\b([^>]*)>([\s\S]*?)<\/w:r>/gi, (runXml, attributes, content) => {
+            const existingProperties = content.match(/^\s*<w:rPr\b[^>]*>[\s\S]*?<\/w:rPr>/i);
+            const propertyXml = this.buildRunPropertyXml(
+                existingProperties ? existingProperties[0] : '<w:rPr></w:rPr>',
+                formatParams
+            );
+            const nextContent = existingProperties
+                ? content.replace(existingProperties[0], propertyXml)
+                : `${propertyXml}${content}`;
+            return `<w:r${attributes}>${nextContent}</w:r>`;
+        });
+    }
+
+    static buildRunPropertyXml(existingXml, formatParams = {}) {
+        let inner = String(existingXml || '')
+            .replace(/^\s*<w:rPr\b[^>]*>/i, '')
+            .replace(/<\/w:rPr>\s*$/i, '');
+
+        const setProperty = (pattern, propertyXml) => {
+            inner = pattern.test(inner)
+                ? inner.replace(pattern, propertyXml)
+                : `${inner}${propertyXml}`;
+        };
+
+        if (formatParams.bold !== undefined) {
+            setProperty(/<w:b\b[^>]*(?:\/>|>[\s\S]*?<\/w:b>)/i, formatParams.bold ? '<w:b/>' : '<w:b w:val="0"/>');
+        }
+        if (formatParams.italic !== undefined) {
+            setProperty(/<w:i\b[^>]*(?:\/>|>[\s\S]*?<\/w:i>)/i, formatParams.italic ? '<w:i/>' : '<w:i w:val="0"/>');
+        }
+        if (formatParams.underline !== undefined) {
+            setProperty(/<w:u\b[^>]*(?:\/>|>[\s\S]*?<\/w:u>)/i, `<w:u w:val="${formatParams.underline ? 'single' : 'none'}"/>`);
+        }
+
+        const fontSize = Number(formatParams.fontSize);
+        if (Number.isFinite(fontSize) && fontSize >= 5 && fontSize <= 200) {
+            const halfPoints = Math.round(fontSize * 2);
+            setProperty(/<w:sz\b[^>]*(?:\/>|>[\s\S]*?<\/w:sz>)/i, `<w:sz w:val="${halfPoints}"/>`);
+            setProperty(/<w:szCs\b[^>]*(?:\/>|>[\s\S]*?<\/w:szCs>)/i, `<w:szCs w:val="${halfPoints}"/>`);
+        }
+
+        if (formatParams.fontColor !== undefined) {
+            const color = String(formatParams.fontColor).replace(/^#/, '').toUpperCase();
+            if (/^[0-9A-F]{6}$/.test(color)) {
+                setProperty(/<w:color\b[^>]*(?:\/>|>[\s\S]*?<\/w:color>)/i, `<w:color w:val="${color}"/>`);
+            }
+        }
+
+        if (formatParams.fontName !== undefined) {
+            const fontName = this.escapeXmlAttribute(formatParams.fontName);
+            setProperty(
+                /<w:rFonts\b[^>]*(?:\/>|>[\s\S]*?<\/w:rFonts>)/i,
+                `<w:rFonts w:ascii="${fontName}" w:hAnsi="${fontName}" w:eastAsia="${fontName}" w:cs="${fontName}"/>`
+            );
+        }
+
+        if (formatParams.highlightColor !== undefined) {
+            const fill = String(formatParams.highlightColor).replace(/^#/, '').toUpperCase();
+            if (/^[0-9A-F]{6}$/.test(fill)) {
+                setProperty(/<w:shd\b[^>]*(?:\/>|>[\s\S]*?<\/w:shd>)/i, `<w:shd w:val="clear" w:color="auto" w:fill="${fill}"/>`);
+            }
+        }
+
+        return `<w:rPr>${inner}</w:rPr>`;
+    }
+
+    static extractOmmlFormulas(ooxml) {
+        const source = String(ooxml || '');
+        const formulas = [];
+        const pattern = /<m:oMathPara\b[\s\S]*?<\/m:oMathPara>|<m:oMath\b[\s\S]*?<\/m:oMath>/gi;
+        let match;
+
+        while ((match = pattern.exec(source)) !== null) {
+            formulas.push(match[0].replace(/>\s+</g, '><').trim());
+        }
+
+        return formulas;
+    }
+
+    static areOmmlFormulasIdentical(before, after) {
+        return before.length === after.length && before.every((formula, index) => (
+            this.normalizeOmmlFormulaForComparison(formula)
+            === this.normalizeOmmlFormulaForComparison(after[index])
+        ));
+    }
+
+    static normalizeOmmlFormulaForComparison(formula) {
+        return String(formula || '')
+            .replace(/>\s+</g, '><')
+            .replace(/<([\w:.-]+)([^<>]*?)(\/?)>/g, (tag, name, rawAttributes, selfClosing) => {
+                const attributes = [];
+                const attributePattern = /([\w:.-]+)\s*=\s*("[^"]*"|'[^']*')/g;
+                let attributeMatch;
+
+                while ((attributeMatch = attributePattern.exec(rawAttributes)) !== null) {
+                    const attributeName = attributeMatch[1];
+                    if (/^xmlns(?::|$)/i.test(attributeName)
+                        || /^w:rsid/i.test(attributeName)
+                        || /^(?:w14|w15):(?:paraId|textId)$/i.test(attributeName)) {
+                        continue;
+                    }
+                    attributes.push(`${attributeName}=${attributeMatch[2]}`);
+                }
+
+                attributes.sort();
+                return `<${name}${attributes.length ? ` ${attributes.join(' ')}` : ''}${selfClosing ? '/' : ''}>`;
+            })
+            .trim();
+    }
+
+    static resolveParagraphStyle(style, headingLevel) {
+        const normalized = String(style || '').trim().toLowerCase().replace(/[\s_-]+/g, '');
+        const explicitLevel = Number(headingLevel);
+        const headingMatch = normalized.match(/^(?:heading|标题)([1-6])$/);
+        const level = Number.isInteger(explicitLevel) && explicitLevel >= 1 && explicitLevel <= 6
+            ? explicitLevel
+            : headingMatch ? Number(headingMatch[1]) : 0;
+
+        if (level) {
+            return this.getHeadingStyleBuiltIn(level);
+        }
+        if (normalized === 'title' || normalized === '大标题' || normalized === '文档标题') {
+            return 'Title';
+        }
+        if (normalized === 'subtitle' || normalized === '副标题') {
+            return 'Subtitle';
+        }
+        if (normalized === 'normal' || normalized === 'body' || normalized === '正文') {
+            return this.getBodyStyleBuiltIn();
+        }
+
+        return null;
+    }
+
+    static resolveAlignment(alignment) {
+        const normalized = String(alignment || '').trim().toLowerCase();
+        const alignMap = {
+            left: Word.Alignment.left,
+            左对齐: Word.Alignment.left,
+            center: Word.Alignment.center,
+            居中: Word.Alignment.center,
+            right: Word.Alignment.right,
+            右对齐: Word.Alignment.right,
+            justify: Word.Alignment.justify,
+            两端对齐: Word.Alignment.justify
+        };
+
+        return alignMap[normalized] || null;
     }
 
     static async insertTable(rows, columns, options = {}, insertionPreference = 'body') {
@@ -427,6 +845,85 @@ class DocumentUtils {
                 rows: normalized.rows,
                 columns: normalized.columns,
                 insertedHeading: Boolean(headingParagraph)
+            };
+        });
+    }
+
+    static async insertTableOfContents(params = {}) {
+        const maxLevel = Math.min(9, Math.max(1, Number(params.maxLevel || params.levels || 3) || 3));
+        const title = this.normalizeText(params.title);
+        const replaceSelection = Boolean(params.replaceSelection);
+
+        return Word.run(async (context) => {
+            const selection = context.document.getSelection();
+            const insertLocation = replaceSelection
+                ? Word.InsertLocation.replace
+                : Word.InsertLocation.after;
+            const paragraphsXml = [];
+
+            if (title) {
+                paragraphsXml.push(
+                    `<w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t xml:space="preserve">${this.escapeXml(title)}</w:t></w:r></w:p>`
+                );
+            }
+
+            paragraphsXml.push(
+                `<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r>`
+                + `<w:r><w:instrText xml:space="preserve"> TOC \\o "1-${maxLevel}" \\h \\z \\u </w:instrText></w:r>`
+                + '<w:r><w:fldChar w:fldCharType="separate"/></w:r>'
+                + '<w:r><w:t>目录将在 Word 中自动更新</w:t></w:r>'
+                + '<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>'
+            );
+
+            selection.insertOoxml(this.buildOoxmlPackage(paragraphsXml.join('')), insertLocation);
+            await context.sync();
+            return { success: true, maxLevel, insertedTitle: Boolean(title) };
+        });
+    }
+
+    static async applyListFormat(params = {}) {
+        const userLevel = Math.min(9, Math.max(1, Number(params.level || params.listLevel || 1) || 1));
+        const requestedLevel = userLevel - 1;
+        const listType = String(params.listType || params.type || 'numbered').trim().toLowerCase();
+
+        return Word.run(async (context) => {
+            const selection = context.document.getSelection();
+            const paragraphs = selection.paragraphs;
+            paragraphs.load('items');
+            await context.sync();
+
+            if (!paragraphs.items.length) {
+                return { success: false, error: '当前选区中没有可设置编号的段落' };
+            }
+
+            const firstParagraph = paragraphs.items[0];
+            if (typeof firstParagraph.startNewList !== 'function') {
+                return { success: false, error: '当前 Word 版本不支持通过加载项创建多级列表' };
+            }
+
+            const list = firstParagraph.startNewList();
+            list.load('id');
+            await context.sync();
+
+            if (typeof list.setLevelNumbering === 'function' && typeof Word.ListNumbering !== 'undefined') {
+                const numbering = listType === 'bullet' || listType === 'bulleted' || listType === '项目符号'
+                    ? Word.ListNumbering.bullet
+                    : Word.ListNumbering.arabic;
+                list.setLevelNumbering(requestedLevel, numbering);
+            }
+
+            paragraphs.items.slice(1).forEach((paragraph) => {
+                if (typeof paragraph.attachToList === 'function') {
+                    paragraph.attachToList(list.id, requestedLevel);
+                }
+            });
+
+            await context.sync();
+            return {
+                success: true,
+                paragraphs: paragraphs.items.length,
+                listType,
+                level: requestedLevel
             };
         });
     }
@@ -487,6 +984,12 @@ class DocumentUtils {
             case 'format':
                 return this.applyFormat(params);
 
+            case 'insertToc':
+                return this.insertTableOfContents(params);
+
+            case 'applyList':
+                return this.applyListFormat(params);
+
             case 'insertTable':
                 return this.insertTable(params.rows, params.columns, {
                     hasHeader: params.hasHeader,
@@ -533,6 +1036,14 @@ class DocumentUtils {
 
         if (normalized === 'inserttable' || normalized === 'insert_table' || normalized === 'table') {
             return 'insertTable';
+        }
+
+        if (normalized === 'inserttoc' || normalized === 'insert_toc' || normalized === 'toc' || normalized === 'tableofcontents') {
+            return 'insertToc';
+        }
+
+        if (normalized === 'applylist' || normalized === 'apply_list' || normalized === 'list' || normalized === 'multilevellist') {
+            return 'applyList';
         }
 
         if (normalized === 'datacheck' || normalized === 'data_check' || normalized === 'data-check') {

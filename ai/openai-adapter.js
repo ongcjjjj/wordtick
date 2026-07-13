@@ -182,7 +182,7 @@ class OpenAIAdapter {
 
         prompt += `\n\n根据用户指令返回 JSON：
 {
-  "action": "modify | format | insertTable | general | dataCheck",
+  "action": "modify | format | insertToc | applyList | insertTable | general | dataCheck",
   "params": {
     "findText": "可选，全文查找替换时使用",
     "replaceText": "可选，替换当前选区或查找到的文本",
@@ -197,7 +197,24 @@ class OpenAIAdapter {
     "highlightColor": "#FFF59D",
     "alignment": "left|center|right|justify",
     "lineSpacing": 24,
+    "lineSpacingMultiplier": 1.5,
     "fontName": "Microsoft YaHei",
+    "style": "Title|Heading1|Heading2|Heading3|Normal",
+    "headingLevel": 1,
+    "spaceBefore": 12,
+    "spaceAfter": 6,
+    "firstLineIndent": 24,
+    "leftIndent": 0,
+    "rightIndent": 0,
+    "keepWithNext": true,
+    "keepTogether": false,
+    "pageBreakBefore": false,
+    "widowControl": true,
+    "maxLevel": 3,
+    "title": "目录",
+    "replaceSelection": false,
+    "listType": "numbered|bulleted",
+    "level": 1,
     "rows": 3,
     "columns": 4,
     "hasHeader": false,

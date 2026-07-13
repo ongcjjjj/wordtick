@@ -696,6 +696,11 @@
             return nextOperation;
         }
 
+        const structuredActions = new Set(['format', 'insertToc', 'applyList', 'insertTable', 'dataCheck']);
+        if (structuredActions.has(nextOperation.action)) {
+            return nextOperation;
+        }
+
         const extractedText = extractInsertableContentFromPrompt(prompt, ommlFormulaEnabled);
         if (ommlFormulaEnabled && extractedText) {
             nextOperation.action = nextOperation.action || 'general';

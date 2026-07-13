@@ -78,8 +78,11 @@ class CommandParser {
             /字体大小|字号|font\s*size/i,
             /字体颜色|颜色|font\s*color|font\s*name/i,
             /对齐|居中|左对齐|右对齐|两端对齐|align/i,
-            /行间距|line\s*spacing/i,
-            /高亮|highlight/i
+            /行间距|行距|段前|段后|首行缩进|悬挂缩进|line\s*spacing/i,
+            /高亮|highlight/i,
+            /大标题|主标题|一级标题|二级标题|三级标题|四级标题|五级标题|六级标题|heading\s*[1-6]|title\s*style/i,
+            /插入目录|生成目录|自动目录|更新目录|table\s+of\s+contents|\btoc\b/i,
+            /多级编号|多级列表|项目符号|编号列表|有序列表|无序列表|[一二三四五六1-6]级编号|numbered\s+list|bulleted\s+list/i
         ];
         return patterns.some((p) => p.test(input));
     }
@@ -145,7 +148,48 @@ class CommandParser {
     }
 
     static parseFormatCommand(input) {
+        if (/目录|table\s+of\s+contents|\bTOC\b/i.test(input)) {
+            const levelMatch = input.match(/(?:到|显示到|包含到|截至)\s*(?:第)?([一二三四五六1-6])级|([1-6])\s*级/i);
+            const levelMap = { 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6 };
+            const rawLevel = levelMatch && (levelMatch[1] || levelMatch[2]);
+            return {
+                action: 'insertToc',
+                params: {
+                    maxLevel: rawLevel ? (levelMap[rawLevel] || parseInt(rawLevel, 10)) : 3,
+                    title: /不要标题|无标题|without\s+title/i.test(input) ? '' : '目录'
+                }
+            };
+        }
+
+        if (/多级编号|多级列表|(?:第)?[一二三四五六1-6]级编号|项目符号|编号列表|有序列表|无序列表|multilevel\s+list|numbered\s+list|bullet(?:ed)?\s+list/i.test(input)) {
+            const levelMatch = input.match(/(?:第)?([一二三四五六1-6])级/);
+            const levelMap = { 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6 };
+            const rawLevel = levelMatch && levelMatch[1];
+            return {
+                action: 'applyList',
+                params: {
+                    listType: /项目符号|无序|bullet/i.test(input) ? 'bulleted' : 'numbered',
+                    level: rawLevel ? (levelMap[rawLevel] || parseInt(rawLevel, 10)) : 1,
+                    multilevel: /多级编号|多级列表|(?:第)?[一二三四五六1-6]级编号|multilevel\s+list/i.test(input)
+                }
+            };
+        }
+
         const params = {};
+
+        const headingMatch = input.match(/(?:设为|设置为|改为|应用)?\s*(文档大标题|大标题|主标题|标题\s*[1-6一二三四五六]级|[一二三四五六1-6]级标题|heading\s*[1-6]|title)/i);
+        if (headingMatch) {
+            const headingText = headingMatch[1];
+            const levelMap = { 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6 };
+            const levelMatch = headingText.match(/([一二三四五六1-6])/);
+            if (/文档大标题|大标题|主标题|^title$/i.test(headingText)) {
+                params.style = 'title';
+            } else if (levelMatch) {
+                params.headingLevel = levelMap[levelMatch[1]] || parseInt(levelMatch[1], 10);
+            }
+        } else if (/正文样式|设为正文|设置为正文|normal\s+style/i.test(input)) {
+            params.style = 'normal';
+        }
 
         if (/加粗|粗体|bold/i.test(input)) {
             params.bold = true;
@@ -159,10 +203,45 @@ class CommandParser {
             params.underline = true;
         }
 
-        const sizeMatch = input.match(/(\d+)\s*(?:号|磅|pt)/i);
-        if (sizeMatch) {
-            params.fontSize = parseInt(sizeMatch[1], 10);
+        const lineSpacingMatch = input.match(/(\d+(?:\.\d+)?)\s*倍(?:行距|行间距)/);
+        const fixedLineSpacingMatch = input.match(/(?:固定值|行距|行间距)(?:为|是|:|：)?\s*(\d+(?:\.\d+)?)\s*(?:磅|pt)/i);
+        const spaceBeforeMatch = input.match(/段前(?:为|是|:|：)?\s*(\d+(?:\.\d+)?)\s*(?:磅|pt)/i);
+        const spaceAfterMatch = input.match(/段后(?:为|是|:|：)?\s*(\d+(?:\.\d+)?)\s*(?:磅|pt)/i);
+        const leftIndentMatch = input.match(/左缩进(?:为|是|:|：)?\s*(\d+(?:\.\d+)?)\s*(?:磅|pt)/i);
+        const rightIndentMatch = input.match(/右缩进(?:为|是|:|：)?\s*(\d+(?:\.\d+)?)\s*(?:磅|pt)/i);
+
+        const chineseSizeMap = {
+            初号: 42, 小初: 36, 一号: 26, 小一: 24,
+            二号: 22, 小二: 18, 三号: 16, 小三: 15,
+            四号: 14, 小四: 12, 五号: 10.5, 小五: 9,
+            六号: 7.5, 小六: 6.5, 七号: 5.5, 八号: 5
+        };
+        const chineseSizeMatch = input.match(/(小初|初号|小一|一号|小二|二号|小三|三号|小四|四号|小五|五号|小六|六号|七号|八号)/);
+        const pointSizeMatch = input.match(/(\d+(?:\.\d+)?)\s*(?:磅|pt)/i);
+        const pointValueUsedByParagraphFormat = fixedLineSpacingMatch || spaceBeforeMatch || spaceAfterMatch || leftIndentMatch || rightIndentMatch;
+        if (chineseSizeMatch) {
+            params.fontSize = chineseSizeMap[chineseSizeMatch[1]];
+        } else if (pointSizeMatch && !pointValueUsedByParagraphFormat) {
+            params.fontSize = parseFloat(pointSizeMatch[1]);
         }
+
+        if (lineSpacingMatch) {
+            params.lineSpacingMultiplier = parseFloat(lineSpacingMatch[1]);
+        } else if (fixedLineSpacingMatch) {
+            params.lineSpacing = parseFloat(fixedLineSpacingMatch[1]);
+        }
+
+        if (spaceBeforeMatch) params.spaceBefore = parseFloat(spaceBeforeMatch[1]);
+        if (spaceAfterMatch) params.spaceAfter = parseFloat(spaceAfterMatch[1]);
+
+        const firstLineMatch = input.match(/首行缩进(?:为|是|:|：)?\s*(\d+(?:\.\d+)?)\s*(?:字符|字)/);
+        if (firstLineMatch) params.firstLineIndent = parseFloat(firstLineMatch[1]) * 12;
+        if (leftIndentMatch) params.leftIndent = parseFloat(leftIndentMatch[1]);
+        if (rightIndentMatch) params.rightIndent = parseFloat(rightIndentMatch[1]);
+
+        if (/段前分页|另起一页|page\s*break\s*before/i.test(input)) params.pageBreakBefore = true;
+        if (/与下段同页|与下段保持|keep\s*with\s*next/i.test(input)) params.keepWithNext = true;
+        if (/段中不分页|段落不跨页|keep\s*lines\s*together/i.test(input)) params.keepTogether = true;
 
         const colorMatch = input.match(/#?([0-9a-fA-F]{6})/);
         if (colorMatch) {
