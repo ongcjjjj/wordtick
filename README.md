@@ -20,7 +20,7 @@
 - Node.js（用于本地起 HTTPS 服务器托管加载项文件）
 - 一个 OpenAI 或 Anthropic 的 API Key（运行时在界面填写，**不写入代码、不上传仓库**）
 
-## 快速开始（Mac）
+## 快速开始（Mac）---win用cc/codex配置安装 or debug（win未测试）
 
 ### 1. 安装本地 HTTPS 证书
 
