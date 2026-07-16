@@ -1,4 +1,4 @@
-# WordTick
+# WordTicket
 
 一个内嵌于 Microsoft Word 的 AI 文档助手（Office 加载项）。选中文字，用自然语言下达指令，让 AI 直接帮你改写、排版、校核数据、插入表格与公式——所有改动都落在当前文档里，无需在 Word 和网页之间来回复制粘贴。
 
